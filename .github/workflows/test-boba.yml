@@ -143,9 +143,9 @@ jobs:
           turbo: ${{ inputs.turbo }}
           suites: |
             - name: local-access
-              config: playwright.local-access.config.ts
+              config: mcpjam-inspector/playwright.local-access.config.ts
             - name: oauth-debugger
-              config: playwright.oauth-debugger.config.ts
+              config: mcpjam-inspector/playwright.oauth-debugger.config.ts
 
       - name: Upload Playwright report
         if: failure()
@@ -220,7 +220,7 @@ jobs:
         uses: coldteadotai/boba@v1
         with:
           working-directory: mcpjam-inspector
-          config: playwright.mobile-layout.config.ts
+          config: mcpjam-inspector/playwright.mobile-layout.config.ts
           turbo: ${{ inputs.turbo }}
           outputs: |
             mcpjam-inspector/test-results/mobile-layout
@@ -320,7 +320,7 @@ jobs:
         uses: coldteadotai/boba@v1
         with:
           working-directory: mcpjam-inspector
-          config: playwright.telemetry.config.ts
+          config: mcpjam-inspector/playwright.telemetry.config.ts
           turbo: ${{ inputs.turbo }}
           outputs: |
             mcpjam-inspector/test-results/telemetry
