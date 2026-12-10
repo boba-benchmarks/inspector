@@ -1,0 +1,338 @@
+name: Tests (Boba benchmark)
+
+# Boba benchmark copy of test.yml at 5c1a001fa. Only the three browser jobs
+# that Main Tests runs on every merge to main are kept, each moved to Boba
+# as https://useboba.dev/setup.md says. One job runs per dispatch, picked by
+# the `job` input, so each benchmark run measures one job.
+#
+# - mobile-layout and telemetry-egress need no secret and reach no outside
+#   service. They run in a fork.
+# - e2e needs E2E_GUEST_SESSION_SHARED_SECRET (MCPJam's community backend).
+#   Without it, playwright.config.ts and playwright.local-access.config.ts
+#   throw at load, so it only runs in MCPJam's own repository.
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Which job to run
+        type: choice
+        options:
+          - mobile-layout
+          - telemetry-egress
+          - e2e
+        default: mobile-layout
+      turbo:
+        description: Run on Boba's Turbo tier
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Unchanged from test.yml (setup guide step 10: leave an existing block as it is).
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "24.22.3"
+  # No CI job in this workflow launches Electron, so skip the (occasionally
+  # flaky) Electron binary download during npm ci.
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+
+jobs:
+  e2e:
+    if: ${{ inputs.job == 'e2e' }}
+    runs-on: coldtea-boba
+    timeout-minutes: 30
+    name: E2E Smoke (Playwright)
+    # Run as the host user so Local Browser keeps Chromium sandboxed.
+    # This job boots the PR's build against the community backend, which runs
+    # backend main, and bars the browser from production
+    # (e2e/community-backend.ts). Minting a guest there takes its guest-session
+    # secret; Main Tests and Release pass it. Keep its errors out of prod
+    # Sentry, which pages us: the build flag turns off the browser SDK,
+    # DO_NOT_TRACK turns off the server's.
+    env:
+      VITE_DISABLE_SENTRY: "true"
+      DO_NOT_TRACK: "1"
+
+    steps:
+      # Git in the Playwright container can fail to discover its CA bundle.
+      # Rebuild the system trust store before checkout and select it explicitly.
+      - name: Prepare container certificates
+        run: |
+          sudo update-ca-certificates --fresh
+          test -s /etc/ssl/certs/ca-certificates.crt
+          echo "GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt" >> "$GITHUB_ENV"
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          # No step here uses git auth after checkout, so don't leave the token
+          # in .git/config where dependency install scripts and tests could read it.
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      # Same node_modules cache as the `test` job — see the rationale there.
+      - name: Cache workspace node_modules
+        id: node-modules
+        uses: actions/cache@v6
+        with:
+          path: |
+            node_modules
+            */node_modules
+            mcpjam-inspector/*/node_modules
+          key: nm-bare-node${{ env.NODE_VERSION }}-${{ hashFiles('package-lock.json', 'mcpjam-inspector/scripts/patch-harness-approvals.mjs') }}
+
+      - name: Install workspace dependencies
+        if: steps.node-modules.outputs.cache-hit != 'true'
+        run: npm ci --legacy-peer-deps
+
+      - name: Install pinned Chromium and system dependencies
+        run: npx playwright install --with-deps chromium
+
+      # GitHub's ubuntu-24.04 image (Main Tests runs here) sets this knob to 1,
+      # which denies the user namespace Chromium's sandbox needs, so Local
+      # Browser aborts with "No usable sandbox!". The launch stays sandboxed;
+      # only this throwaway runner is relaxed. Blacksmith's image doesn't
+      # restrict it. Same step as local-browser-security.yml.
+      - name: Allow the unprivileged user namespace Chromium's sandbox needs
+        run: |
+          key=kernel.apparmor_restrict_unprivileged_userns
+          if sysctl -n "$key" >/dev/null 2>&1; then
+            sudo sysctl -w "$key"=0
+          else
+            echo "$key is not present on this image; nothing to relax."
+          fi
+
+      - name: Build inspector
+        # Playwright's webServer boots `npm run start`, which serves built artifacts.
+        run: npm run build -w @mcpjam/inspector
+
+      # The first half of `npm run test:e2e:oauth-debugger`
+      # ("npm run sdk:build && playwright test -c ..."), moved out of the test
+      # step because Boba runs only the Playwright part (setup guide step 4).
+      - name: Build the SDK for the OAuth Debugger e2e
+        run: npm run sdk:build -w @mcpjam/inspector
+
+      # Was step env on the two test steps. Written after every install step,
+      # so npm ci's lifecycle scripts still never see the secret.
+      - name: Set E2E env
+        env:
+          MCPJAM_GUEST_SESSION_SHARED_SECRET: ${{ secrets.E2E_GUEST_SESSION_SHARED_SECRET }}
+        run: |
+          {
+            echo "MCPJAM_GUEST_SESSION_SHARED_SECRET=$MCPJAM_GUEST_SESSION_SHARED_SECRET"
+            echo "VITE_DISABLE_SENTRY=true"
+            echo "DO_NOT_TRACK=1"
+            echo "CI=true"
+          } >> "$GITHUB_ENV"
+
+      # Was three steps: Run Playwright smoke (playwright.config.ts),
+      # Run local access e2e and Run OAuth Debugger e2e.
+      - name: Run Playwright smoke, local access and OAuth Debugger e2e
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: mcpjam-inspector
+          turbo: ${{ inputs.turbo }}
+          suites: |
+            - name: local-access
+              config: playwright.local-access.config.ts
+            - name: oauth-debugger
+              config: playwright.oauth-debugger.config.ts
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            mcpjam-inspector/playwright-report/
+            mcpjam-inspector/test-results/
+            ${{ runner.temp }}/boba-report*
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Split out of `e2e`, where it ran last and made that job the suite's long
+  # pole (~3 of its ~7.5 min). It serves the client from a Vite dev server of
+  # its own and needs no backend or guest secret.
+  mobile-layout:
+    if: ${{ inputs.job == 'mobile-layout' }}
+    runs-on: coldtea-boba
+    timeout-minutes: 20
+    name: Mobile layout (Playwright)
+    env:
+      VITE_DISABLE_SENTRY: "true"
+      DO_NOT_TRACK: "1"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      # Same node_modules cache as `e2e` — bare runner, not the container.
+      - name: Cache workspace node_modules
+        id: node-modules
+        uses: actions/cache@v6
+        with:
+          path: |
+            node_modules
+            */node_modules
+            mcpjam-inspector/*/node_modules
+          key: nm-bare-node${{ env.NODE_VERSION }}-${{ hashFiles('package-lock.json', 'mcpjam-inspector/scripts/patch-harness-approvals.mjs') }}
+
+      - name: Install workspace dependencies
+        if: steps.node-modules.outputs.cache-hit != 'true'
+        run: npm ci --legacy-peer-deps
+
+      - name: Install pinned Chromium and system dependencies
+        run: npx playwright install --with-deps chromium
+
+      - name: Build inspector
+        # The same build `e2e` runs before these specs ran there: the SDK and
+        # the bundles the client imports.
+        run: npm run build -w @mcpjam/inspector
+
+      # Was step env on the test step.
+      - name: Set E2E env
+        run: |
+          {
+            echo "MOBILE_LAYOUT_RESULTS_DIR=test-results/mobile-layout"
+            echo "VITE_DISABLE_SENTRY=true"
+            echo "DO_NOT_TRACK=1"
+            echo "CI=true"
+          } >> "$GITHUB_ENV"
+
+      - name: Run mobile layout regressions
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: mcpjam-inspector
+          config: playwright.mobile-layout.config.ts
+          turbo: ${{ inputs.turbo }}
+          outputs: |
+            mcpjam-inspector/test-results/mobile-layout
+
+      - name: Upload mobile layout report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report-mobile-layout
+          path: |
+            mcpjam-inspector/test-results/mobile-layout/
+            ${{ runner.temp }}/boba-report
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Two telemetry-on browser jobs upstream, on two harnesses: this one
+  # (`telemetry-egress`) drives the whole hosted app and proves no credential
+  # URL leaves through PostHog or Sentry. `telemetry-privacy` is not part of
+  # this benchmark.
+  telemetry-egress:
+    if: ${{ inputs.job == 'telemetry-egress' }}
+    runs-on: coldtea-boba
+    # The old per-shard value (setup guide step 9: never the sum).
+    timeout-minutes: 30
+    name: Telemetry egress (Playwright, telemetry on)
+    # Same pinned Playwright image as `e2e` — Chromium + system deps are
+    # preinstalled, and its Chromium is the one this Playwright version expects.
+    container: mcr.microsoft.com/playwright:v1.63.0-noble
+    # Its 18 tests run one at a time (playwright.telemetry.config.ts) and
+    # mostly wait out real SDK flush timers: ~7 min in one job, the suite's
+    # long pole. The three-shard matrix is merged into this one Boba job
+    # (setup guide: "merge a matrix that only splits the same tests into
+    # shards into one Boba job").
+    # A hosted build with Sentry and PostHog ON, because they are what it
+    # tests: every request to the PostHog relay and to Sentry ingest
+    # intercepted with `page.route`, recorded, decoded and searched for
+    # planted credentials. Nothing is forwarded — the spec fulfils every
+    # request itself, serves the app from the build, and stands in for
+    # Convex — so unlike `e2e` there is no VITE_DISABLE_SENTRY: turning Sentry
+    # off would turn half the proof off. No server runs, so the server-side
+    # DO_NOT_TRACK has nothing to apply to.
+    # See mcpjam-inspector/e2e/telemetry/browser-harness.ts.
+
+    steps:
+      # Git in the Playwright container can fail to discover its CA bundle.
+      # Rebuild the system trust store before checkout and select it explicitly.
+      - name: Prepare container certificates
+        run: |
+          update-ca-certificates --fresh
+          test -s /etc/ssl/certs/ca-certificates.crt
+          echo "GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt" >> "$GITHUB_ENV"
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          # No step here uses git auth after checkout, so don't leave the token
+          # in .git/config where dependency install scripts and tests could read it.
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      # Same node_modules cache as the `test` and `e2e` jobs.
+      - name: Cache workspace node_modules
+        id: node-modules
+        uses: actions/cache@v6
+        with:
+          path: |
+            node_modules
+            */node_modules
+            mcpjam-inspector/*/node_modules
+          key: nm-playwright-v1.63.0-noble-node${{ env.NODE_VERSION }}-${{ hashFiles('package-lock.json', 'mcpjam-inspector/scripts/patch-harness-approvals.mjs') }}
+
+      - name: Install workspace dependencies
+        if: steps.node-modules.outputs.cache-hit != 'true'
+        run: npm ci --legacy-peer-deps
+
+      - name: Build inspector
+        # The same build `e2e` runs: it builds the SDK and the bundles the
+        # client imports. The telemetry client build below reuses them.
+        run: npm run build -w @mcpjam/inspector
+
+      - name: Build the telemetry client
+        # Hosted mode (what records), PostHog and Sentry on, a Convex URL the
+        # spec stands in for. Written to dist/telemetry-client, next to the
+        # normal client, never instead of it.
+        run: npm run build:client:telemetry-e2e -w @mcpjam/inspector
+
+      - name: Set E2E env
+        run: echo "CI=true" >> "$GITHUB_ENV"
+
+      # Was `npm run test:e2e:telemetry -w @mcpjam/inspector -- --shard=N/3`.
+      - name: Run telemetry egress e2e
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: mcpjam-inspector
+          config: playwright.telemetry.config.ts
+          turbo: ${{ inputs.turbo }}
+          outputs: |
+            mcpjam-inspector/test-results/telemetry
+
+      - name: Upload telemetry egress report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report-telemetry
+          path: |
+            mcpjam-inspector/playwright-report/telemetry/
+            mcpjam-inspector/test-results/telemetry/
+            ${{ runner.temp }}/boba-report
+          retention-days: 7
+          if-no-files-found: ignore
