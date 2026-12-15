@@ -1,0 +1,137 @@
+# Fork benchmark of MCPJam/inspector at 93f0a7bb6a01fe26bb230582ff13f88c5a6b1f14
+# (Release 3.30.0):
+# the Inspector Vitest suite (their "Inspector Tests 1/6" to "6/6", test.yml
+# lines 537-715) as one unsharded Boba job, full scope, as Main Tests and
+# Release run it. No secret is read: the six upstream jobs read none either.
+#
+# What changed against test.yml, and nothing else:
+#  - The fork's tree has upstream's workflows removed, so none of them can fire
+#    here. Some tests read those files, so the job restores upstream's .github
+#    as plain files in its own checkout before anything runs, and checks the
+#    tree then equals the upstream commit. Nothing is pushed or enabled.
+#  - workflow_dispatch only, with a `turbo` input; every other job is removed.
+#  - The six shard jobs are one job on runs-on coldtea-boba. The `scope` job is
+#    gone, so SCOPE/SHARDS/SHARD are gone: upstream, a run with no scope (Main
+#    Tests, Release, a failed scope) is `full`, and this is that case.
+#  - `npm run test -w @mcpjam/inspector` is split into its parts, unchanged:
+#    the `pretest` bundling, `node --test scripts/__tests__/*.test.mjs`, then
+#    `vitest run` with NODE_OPTIONS=--max-old-space-size=6144 (what cross-env
+#    set). Only the Vitest part goes through Boba.
+#  - retry-worker-crash.mjs is not used: Boba runs the Vitest command itself.
+#  - The node_modules cache uses actions/cache (restore and save) instead of
+#    actions/cache/restore. Upstream the `test` job saves the entry the shards
+#    restore; with no `test` job here nothing would save it and every run
+#    would pay a cold `npm ci`. Same key, same paths as upstream.
+name: Inspector Tests (Boba benchmark)
+
+on:
+  workflow_dispatch:
+    inputs:
+      turbo:
+        description: Run on Turbo (true) or Standard (false)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "24.22.3"
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+
+jobs:
+  inspector:
+    name: Inspector Tests (${{ inputs.turbo && 'Turbo' || 'Standard' }})
+    runs-on: coldtea-boba
+    # Upstream each of six shards has 30. One job now carries all six; Boba
+    # stops any job at 60 minutes.
+    timeout-minutes: 60
+    container: mcr.microsoft.com/playwright:v1.63.0-noble
+    steps:
+      # Git in the Playwright container can fail to discover its CA bundle.
+      # Rebuild the system trust store before checkout and select it explicitly.
+      - name: Prepare container certificates
+        run: |
+          update-ca-certificates --fresh
+          test -s /etc/ssl/certs/ca-certificates.crt
+          echo "GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt" >> "$GITHUB_ENV"
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # The commit under test is upstream's plus this workflow, so HEAD^ is the
+      # upstream commit and fetch-depth 2 has it.
+      - name: Restore upstream .github as files
+        shell: bash
+        run: |
+          set -eu
+          upstream=93f0a7bb6a01fe26bb230582ff13f88c5a6b1f14
+          git -c safe.directory="$GITHUB_WORKSPACE" cat-file -e "$upstream^{commit}"
+          git -c safe.directory="$GITHUB_WORKSPACE" restore --source="$upstream" --staged --worktree -- .github
+          git -c safe.directory="$GITHUB_WORKSPACE" diff --quiet "$upstream" --
+          test -z "$(git -c safe.directory="$GITHUB_WORKSPACE" ls-files --others)"
+          ls .github/workflows | wc -l
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Cache workspace node_modules
+        id: node-modules
+        uses: actions/cache@v6
+        with:
+          path: |
+            node_modules
+            */node_modules
+            mcpjam-inspector/*/node_modules
+          key: nm-playwright-v1.63.0-noble-node${{ env.NODE_VERSION }}-${{ hashFiles('package-lock.json', 'mcpjam-inspector/scripts/patch-harness-approvals.mjs') }}
+
+      - name: Install workspace dependencies
+        if: steps.node-modules.outputs.cache-hit != 'true'
+        run: npm ci --legacy-peer-deps
+
+      - name: Build the SDK
+        run: npm run build:js -w @mcpjam/sdk
+
+      # The workspace's `pretest` script, which `npm run test` fired before the
+      # suite: the evaluators build and the bundles the tests import.
+      - name: Bundle what the inspector tests need (pretest)
+        run: npm run pretest -w @mcpjam/inspector
+
+      # The first half of the workspace's `test` script. Not Vitest, so it
+      # stays a step of its own.
+      - name: Inspector script tests (node --test)
+        working-directory: mcpjam-inspector
+        shell: bash
+        run: node --test scripts/__tests__/*.test.mjs
+
+      # The run step did the safe.directory line; NODE_OPTIONS is what the
+      # `test` script's cross-env set for vitest.
+      - name: Set test env
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "NODE_OPTIONS=--max-old-space-size=6144" >> "$GITHUB_ENV"
+          echo "CI=true" >> "$GITHUB_ENV"
+
+      # The second half of the `test` script: `vitest run` from
+      # mcpjam-inspector/, all five projects (server, client, shared, src, lib),
+      # no shard.
+      - name: Run inspector tests on Boba
+        uses: coldteadotai/boba@16532952b4d0ecd40a5cc80cdbddcc33dacc6777
+        with:
+          framework: vitest
+          config: mcpjam-inspector/vitest.config.ts
+          working-directory: mcpjam-inspector
+          turbo: ${{ inputs.turbo }}
+          fail-fast: false
+          timeout-minutes: 60
